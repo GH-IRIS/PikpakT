@@ -103,6 +103,15 @@ def parse_allowed_ids(raw: str | None = None) -> set[str]:
 class BotAPI:
     def __init__(self, token: str) -> None:
         self.base_url = f"https://api.telegram.org/bot{token}"
+        self.file_base_url = f"https://api.telegram.org/file/bot{token}"
+
+    def download_file(self, file_id: str) -> bytes:
+        meta = self.call("getFile", {"file_id": file_id}, timeout=20)
+        if not meta.get("ok") or not (meta.get("result") or {}).get("file_path"):
+            raise RuntimeError(meta.get("description") or "Could not get Telegram file path.")
+        fpath = meta["result"]["file_path"]
+        with urllib.request.urlopen(f"{self.file_base_url}/{fpath}", timeout=60) as resp:
+            return resp.read()
 
     def call(self, method: str, payload: dict[str, Any] | None = None, timeout: int = 25) -> dict[str, Any]:
         req = urllib.request.Request(
@@ -272,22 +281,32 @@ def main() -> None:
     store = UserStore()
     allowed_ids = parse_allowed_ids()
 
-    api.call(
-        "setMyCommands",
-        {
-            "commands": [
-                {"command": "start", "description": "Show menu & quick action buttons"},
-                {"command": "login", "description": "Sign in to your PikPak account"},
-                {"command": "check", "description": "Check latest videos in PikPak My Telegram"},
-                {"command": "watch", "description": "Toggle auto-watch on My Telegram (on/off)"},
-                {"command": "settings", "description": "Choose Whisper model & language"},
-                {"command": "folder", "description": "Set PikPak target folder (default T1.12)"},
-                {"command": "logout", "description": "Sign out of PikPak"},
-                {"command": "help", "description": "How to use PikPak Subtitle Translator"},
-            ]
-        },
-    )
-    api.call("setChatMenuButton", {"menu_button": {"type": "commands"}})
+    menu_registered = False
+
+    def _register_bot_menu() -> None:
+        nonlocal menu_registered
+        if menu_registered:
+            return
+        r1 = api.call(
+            "setMyCommands",
+            {
+                "commands": [
+                    {"command": "start", "description": "Show menu & quick action buttons"},
+                    {"command": "login", "description": "Sign in to your PikPak account"},
+                    {"command": "check", "description": "Check latest videos in PikPak My Telegram"},
+                    {"command": "watch", "description": "Toggle auto-watch on My Telegram (on/off)"},
+                    {"command": "settings", "description": "Choose Whisper model & language"},
+                    {"command": "folder", "description": "Set PikPak target folder (default T1.12)"},
+                    {"command": "logout", "description": "Sign out of PikPak"},
+                    {"command": "help", "description": "How to use PikPak Subtitle Translator"},
+                ]
+            },
+        )
+        r2 = api.call("setChatMenuButton", {"menu_button": {"type": "commands"}})
+        if r1.get("ok") and r2.get("ok"):
+            menu_registered = True
+
+    _register_bot_menu()
 
     def _process_video(chat_id: int | str, file_id: str, include_srt: bool) -> None:
         prefs = store.get_prefs(chat_id)
@@ -436,6 +455,56 @@ def main() -> None:
                 reply_markup=build_video_prompt_markup(str(v["id"]), prefs),
             )
 
+    def _handle_direct_media(cid: int | str, media: dict[str, Any], prefs: dict[str, Any]) -> None:
+        pp = PikPakClient(token_file=store.token_path(cid))
+        if not pp.token:
+            api.send_message(cid, "Please sign in to PikPak first, then resend or check My Telegram:", reply_markup=build_home_inline_markup())
+            return
+        fname = str(media.get("file_name") or f"video_{media.get('file_unique_id', 'tg')}.mp4")
+        fsize = int(media.get("file_size") or 0)
+        mime = str(media.get("mime_type") or "video/mp4")
+        size_mb = f"{fsize / (1024 * 1024):.1f} MB" if fsize else "unknown size"
+        forward_markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "📥 Check My Telegram", "callback_data": "check_now"},
+                    {"text": "👁️ Toggle Auto-Watch", "callback_data": "toggle_watch_msg"},
+                ],
+                [{"text": "🤖 Open @PikPak_Bot", "url": "https://t.me/PikPak_Bot"}],
+            ]
+        }
+        if fsize > 19 * 1024 * 1024 or not media.get("file_id"):
+            api.send_message(
+                cid,
+                f"🎬 Received <b>{html.escape(fname)}</b> ({size_mb}).\n\n"
+                "Telegram restricts custom bots from downloading files over <b>20 MB</b> directly.\n"
+                "1. Forward this video to @PikPak_Bot (saves up to 4 GB into <b>My Telegram</b>).\n"
+                "2. Tap <b>📥 Check My Telegram</b> below (or enable <b>👁️ Auto-Watch</b>) to save with or without <code>.srt</code>!",
+                reply_markup=forward_markup,
+            )
+            return
+
+        api.send_message(cid, f"⏳ Saving <b>{html.escape(fname)}</b> ({size_mb}) to your PikPak <b>My Telegram</b>...")
+        try:
+            raw_bytes = api.download_file(str(media["file_id"]))
+            tg_id = pp.find_my_telegram_folder() or pp.ensure_folder("My Telegram")
+            up = pp.upload_bytes(fname, raw_bytes, parent_id=tg_id, content_type=mime)
+            fid = str(up.get("id") or "")
+            if not fid:
+                raise RuntimeError("PikPak did not return a file ID.")
+            api.send_message(
+                cid,
+                f"✅ Saved to PikPak <b>My Telegram</b>:\n🎬 <b>{html.escape(fname)}</b> ({size_mb})\n\nChoose an option:",
+                reply_markup=build_video_prompt_markup(fid, prefs),
+            )
+        except Exception as exc:
+            api.send_message(
+                cid,
+                f"⚠️ Direct upload did not complete ({html.escape(str(exc))}).\n\n"
+                "Forward the video to @PikPak_Bot so it saves in PikPak <b>My Telegram</b>, then tap <b>📥 Check My Telegram</b>:",
+                reply_markup=forward_markup,
+            )
+
     threading.Thread(target=_watcher_loop, daemon=True).start()
     print("PikPak Subtitle Translator Telegram Bot running...")
 
@@ -446,6 +515,7 @@ def main() -> None:
             if not resp.get("ok"):
                 time.sleep(3)
                 continue
+            _register_bot_menu()
             for upd in resp.get("result", []):
                 last_update_id = max(last_update_id, int(upd["update_id"]))
                 cb = upd.get("callback_query")
@@ -534,13 +604,19 @@ def main() -> None:
                 msg = upd.get("message") or {}
                 cid = (msg.get("chat") or {}).get("id")
                 text = (msg.get("text") or "").strip()
-                if not cid or not text:
+                caption = (msg.get("caption") or "").strip()
+                media = msg.get("video") or msg.get("document") or msg.get("animation")
+                if not cid or (not text and not caption and not media):
                     continue
                 if allowed_ids and str(cid) not in allowed_ids:
                     api.send_message(cid, "🔒 This bot is set to private mode. Clone GH-IRIS/PikpakT and paste your own @BotFather token to run your own bot.")
                     continue
                 prefs = store.get_prefs(cid)
                 pp = PikPakClient(token_file=store.token_path(cid))
+
+                if media and not text.startswith("/"):
+                    threading.Thread(target=_handle_direct_media, args=(cid, media, prefs), daemon=True).start()
+                    continue
 
                 if text.startswith("/start") or text.startswith("/help") or text == "❓ Menu & Help":
                     api.send_message(
@@ -577,6 +653,28 @@ def main() -> None:
                     api.send_message(cid, t, reply_markup=m)
                 elif text.startswith("/check") or text == "📥 My Telegram":
                     _send_check_videos(cid)
+                elif re.search(r"(?:magnet:\?|https?://)\S+", text):
+                    if not pp.token:
+                        api.send_message(cid, "Please sign in to PikPak first:", reply_markup=build_home_inline_markup())
+                    else:
+                        link_m = re.search(r"(?:magnet:\?|https?://)\S+", text)
+                        url = link_m.group(0) if link_m else ""
+                        try:
+                            tg_id = pp.find_my_telegram_folder() or ""
+                            pp.add_link(url, parent_id=tg_id)
+                            api.send_message(
+                                cid,
+                                "✅ Link sent to PikPak cloud download! Once ready, tap <b>📥 My Telegram</b>:",
+                                reply_markup={"inline_keyboard": [[{"text": "📥 Check My Telegram", "callback_data": "check_now"}]]},
+                            )
+                        except Exception as exc:
+                            api.send_message(cid, f"⚠️ Could not add link: {html.escape(str(exc))}")
+                elif text:
+                    api.send_message(
+                        cid,
+                        "Use the menu buttons below or forward a video to @PikPak_Bot, then tap <b>📥 My Telegram</b>.",
+                        reply_markup=build_home_inline_markup(),
+                    )
         except Exception as exc:
             print(f"[Bot] Loop error: {exc}")
             time.sleep(3)
