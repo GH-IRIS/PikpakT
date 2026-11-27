@@ -181,6 +181,45 @@ class BotAPI:
             return {"ok": False, "description": safe_err}
 
 
+def build_main_reply_keyboard() -> dict[str, Any]:
+    """Persistent button menu near Telegram's typing bar."""
+    return {
+        "keyboard": [
+            [{"text": "📥 My Telegram"}, {"text": "⚙️ Settings"}],
+            [{"text": "👁️ Auto-Watch"}, {"text": "📁 Target Folder"}],
+            [{"text": "🔑 Sign In"}, {"text": "❓ Menu & Help"}],
+        ],
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
+
+
+def build_login_markup(verify_url: str) -> dict[str, Any]:
+    """Inline URL button for PikPak login (no ugly plain text links)."""
+    return {
+        "inline_keyboard": [
+            [{"text": "🔑 Open PikPak Login Page", "url": verify_url}],
+            [{"text": "🔄 Generate New Login Link", "callback_data": "login_start"}],
+        ]
+    }
+
+
+def build_home_inline_markup() -> dict[str, Any]:
+    """Inline buttons similar to the official PikPak bot."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔑 Sign In to PikPak", "callback_data": "login_start"},
+                {"text": "📥 My Telegram", "callback_data": "check_now"},
+            ],
+            [
+                {"text": "⚙️ Language & Model", "callback_data": "open_settings"},
+                {"text": "👁️ Toggle Auto-Watch", "callback_data": "toggle_watch_msg"},
+            ],
+        ]
+    }
+
+
 def build_video_prompt_markup(file_id: str, prefs: dict[str, Any]) -> dict[str, Any]:
     lang_label = SUPPORTED_SOURCE_LANGUAGES.get(prefs["source_lang"], prefs["source_lang"])
     return {
@@ -237,6 +276,7 @@ def main() -> None:
         "setMyCommands",
         {
             "commands": [
+                {"command": "start", "description": "Show menu & quick action buttons"},
                 {"command": "login", "description": "Sign in to your PikPak account"},
                 {"command": "check", "description": "Check latest videos in PikPak My Telegram"},
                 {"command": "watch", "description": "Toggle auto-watch on My Telegram (on/off)"},
@@ -247,6 +287,7 @@ def main() -> None:
             ]
         },
     )
+    api.call("setChatMenuButton", {"menu_button": {"type": "commands"}})
 
     def _process_video(chat_id: int | str, file_id: str, include_srt: bool) -> None:
         prefs = store.get_prefs(chat_id)
@@ -347,6 +388,54 @@ def main() -> None:
                     pass
             time.sleep(20)
 
+    def _send_login_prompt(cid: int | str) -> None:
+        dev = request_device_code()
+        verify_url = str(dev.get("verification_uri_complete") or dev.get("verification_url") or "")
+        api.send_message(
+            cid,
+            f"🔑 <b>Sign in to PikPak</b>\n\nTap the button below to approve access in your browser.\n"
+            f"Code: <code>{html.escape(str(dev.get('user_code', '')))}</code>",
+            reply_markup=build_login_markup(verify_url),
+        )
+
+        def _finish_login(target_cid=cid, d=dev):
+            tok = poll_device_token(d["device_code"], int(d.get("expires_in", 180)), int(d.get("interval", 3)))
+            if tok:
+                PikPakClient(token_file=store.token_path(target_cid)).save_token(tok)
+                api.send_message(
+                    target_cid,
+                    "✅ <b>Signed in to PikPak!</b>\nUse the buttons below or tap 📥 My Telegram to start.",
+                    reply_markup=build_main_reply_keyboard(),
+                )
+            else:
+                api.send_message(target_cid, "⚠️ Login timed out. Tap <b>🔑 Sign In</b> to try again.")
+
+        threading.Thread(target=_finish_login, daemon=True).start()
+
+    def _send_check_videos(cid: int | str) -> None:
+        prefs = store.get_prefs(cid)
+        pp = PikPakClient(token_file=store.token_path(cid))
+        if not pp.token:
+            api.send_message(cid, "Please sign in first:", reply_markup=build_home_inline_markup())
+            return
+        tg_id = pp.find_my_telegram_folder()
+        if not tg_id:
+            api.send_message(cid, "No <b>My Telegram</b> folder found in PikPak yet.")
+            return
+        vids = [
+            it for it in pp.list_folder_all(tg_id, max_items=30)
+            if it.get("kind") != "folder" and re.search(r"\.(?:mp4|mkv|webm|avi|mov|m4v)$", str(it.get("name") or ""), re.I)
+        ]
+        if not vids:
+            api.send_message(cid, "No videos found in <b>My Telegram</b>.")
+            return
+        for v in vids[:5]:
+            api.send_message(
+                cid,
+                f"🎬 <b>{html.escape(str(v.get('name')))}</b> ({html.escape(str(v.get('size', '-')))})",
+                reply_markup=build_video_prompt_markup(str(v["id"]), prefs),
+            )
+
     threading.Thread(target=_watcher_loop, daemon=True).start()
     print("PikPak Subtitle Translator Telegram Bot running...")
 
@@ -373,6 +462,21 @@ def main() -> None:
                         continue
                     prefs = store.get_prefs(cid)
 
+                    if data == "login_start":
+                        _send_login_prompt(cid)
+                        continue
+                    if data == "check_now":
+                        _send_check_videos(cid)
+                        continue
+                    if data == "open_settings":
+                        t, m = build_settings_markup(prefs)
+                        api.send_message(cid, t, reply_markup=m)
+                        continue
+                    if data == "toggle_watch_msg":
+                        prefs["watch"] = not prefs.get("watch", False)
+                        store.save_prefs(cid, prefs)
+                        api.send_message(cid, f"👁️ Auto-watch on <b>My Telegram</b> is now <b>{'ON' if prefs['watch'] else 'OFF'}</b>.")
+                        continue
                     if data.startswith("go:"):
                         _, with_srt, fid = data.split(":", 2)
                         threading.Thread(target=_process_video, args=(cid, fid, with_srt == "1"), daemon=True).start()
@@ -438,74 +542,41 @@ def main() -> None:
                 prefs = store.get_prefs(cid)
                 pp = PikPakClient(token_file=store.token_path(cid))
 
-                if text.startswith("/start") or text.startswith("/help"):
+                if text.startswith("/start") or text.startswith("/help") or text == "❓ Menu & Help":
                     api.send_message(
                         cid,
                         "<b>PikPak Subtitle Translator Bot</b>\n\n"
-                        "1. Run /login to connect your own PikPak account.\n"
-                        "2. Forward videos to the official @PikPak_Bot so they save into <b>My Telegram</b>.\n"
-                        "3. Run /check (or enable /watch on) to pick <b>With .srt</b> / <b>Without .srt</b>, language, and Whisper model!\n\n"
+                        "1. Tap <b>🔑 Sign In to PikPak</b> to connect your own PikPak account.\n"
+                        "2. Forward videos to @PikPak_Bot so they save into <b>My Telegram</b>.\n"
+                        "3. Tap <b>📥 My Telegram</b> (or enable Auto-Watch) to pick <b>Save With .srt</b> / <b>Save Without .srt</b>, language, and Whisper model.\n\n"
                         f"🔒 <b>Your Telegram ID:</b> <code>{cid}</code>\n"
-                        "<i>Tip: Put this ID in ALLOWED_TELEGRAM_IDS inside .env to lock your bot so only you can use it.</i>\n\n"
-                        "<b>Commands:</b> /login | /check | /watch | /settings | /folder &lt;name&gt; | /logout",
+                        "<i>Tip: Put this ID in ALLOWED_TELEGRAM_IDS inside .env to lock your bot to yourself.</i>",
+                        reply_markup=build_main_reply_keyboard(),
                     )
-                elif text.startswith("/login"):
-                    dev = request_device_code()
-                    api.send_message(
-                        cid,
-                        f"🔑 <b>Sign in to PikPak</b>\n\nOpen this link to authorize:\n{html.escape(dev['verification_uri_complete'])}\n"
-                        f"Code: <code>{html.escape(dev.get('user_code',''))}</code>",
-                    )
-
-                    def _finish_login(target_cid=cid, d=dev):
-                        tok = poll_device_token(d["device_code"], int(d.get("expires_in", 180)), int(d.get("interval", 3)))
-                        if tok:
-                            PikPakClient(token_file=store.token_path(target_cid)).save_token(tok)
-                            api.send_message(target_cid, "✅ Signed in to PikPak! Try /check or /watch on.")
-                        else:
-                            api.send_message(target_cid, "⚠️ Login timed out. Run /login again.")
-
-                    threading.Thread(target=_finish_login, daemon=True).start()
+                    api.send_message(cid, "Quick Actions:", reply_markup=build_home_inline_markup())
+                elif text.startswith("/login") or text == "🔑 Sign In":
+                    _send_login_prompt(cid)
                 elif text.startswith("/logout"):
                     pp.clear_token()
                     api.send_message(cid, "Signed out of PikPak.")
-                elif text.startswith("/folder"):
-                    arg = text[7:].strip()
+                elif text.startswith("/folder") or text == "📁 Target Folder":
+                    arg = text[7:].strip() if text.startswith("/folder") else ""
                     if not arg:
-                        api.send_message(cid, f"Current target folder: <code>{html.escape(prefs['target_folder'])}</code>\nChange: <code>/folder T1.12</code>")
+                        api.send_message(cid, f"Current target folder: <code>{html.escape(prefs['target_folder'])}</code>\nChange via: <code>/folder T1.12</code>")
                     else:
                         prefs["target_folder"] = arg
                         store.save_prefs(cid, prefs)
                         api.send_message(cid, f"✅ Target folder set to <b>{html.escape(arg)}</b>.")
-                elif text.startswith("/watch"):
-                    arg = text[6:].strip().lower()
+                elif text.startswith("/watch") or text == "👁️ Auto-Watch":
+                    arg = text[6:].strip().lower() if text.startswith("/watch") else ""
                     prefs["watch"] = arg in ("on", "1", "true") if arg else not prefs.get("watch", False)
                     store.save_prefs(cid, prefs)
                     api.send_message(cid, f"👁️ Auto-watch on <b>My Telegram</b> is now <b>{'ON' if prefs['watch'] else 'OFF'}</b>.")
-                elif text.startswith("/settings"):
+                elif text.startswith("/settings") or text == "⚙️ Settings":
                     t, m = build_settings_markup(prefs)
                     api.send_message(cid, t, reply_markup=m)
-                elif text.startswith("/check"):
-                    if not pp.token:
-                        api.send_message(cid, "Please sign in first with /login.")
-                        continue
-                    tg_id = pp.find_my_telegram_folder()
-                    if not tg_id:
-                        api.send_message(cid, "No <b>My Telegram</b> folder found in PikPak yet.")
-                        continue
-                    vids = [
-                        it for it in pp.list_folder_all(tg_id, max_items=30)
-                        if it.get("kind") != "folder" and re.search(r"\.(?:mp4|mkv|webm|avi|mov|m4v)$", str(it.get("name") or ""), re.I)
-                    ]
-                    if not vids:
-                        api.send_message(cid, "No videos found in <b>My Telegram</b>.")
-                        continue
-                    for v in vids[:5]:
-                        api.send_message(
-                            cid,
-                            f"🎬 <b>{html.escape(str(v.get('name')))}</b> ({html.escape(str(v.get('size', '-')))})",
-                            reply_markup=build_video_prompt_markup(str(v["id"]), prefs),
-                        )
+                elif text.startswith("/check") or text == "📥 My Telegram":
+                    _send_check_videos(cid)
         except Exception as exc:
             print(f"[Bot] Loop error: {exc}")
             time.sleep(3)

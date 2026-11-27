@@ -16,7 +16,15 @@ from subtitles import (
     segments_to_srt,
     validate_model_name,
 )
-from telegram_bot import UserStore, build_settings_markup, build_video_prompt_markup, parse_allowed_ids
+from telegram_bot import (
+    UserStore,
+    build_home_inline_markup,
+    build_login_markup,
+    build_main_reply_keyboard,
+    build_settings_markup,
+    build_video_prompt_markup,
+    parse_allowed_ids,
+)
 
 
 class FakePikPak(PikPakClient):
@@ -122,6 +130,14 @@ class TestPikPakSrt(unittest.TestCase):
             st_text, st_mk = build_settings_markup(prefs)
             self.assertIn("large-v3-turbo", st_text)
             self.assertTrue(len(st_mk["inline_keyboard"]) == 2)
+
+            rk = build_main_reply_keyboard()
+            self.assertTrue(rk["is_persistent"])
+            self.assertTrue(rk["resize_keyboard"])
+            lm = build_login_markup("https://mypikpak.com/drive/qr-login?user_code=123")
+            self.assertEqual(lm["inline_keyboard"][0][0]["url"], "https://mypikpak.com/drive/qr-login?user_code=123")
+            hm = build_home_inline_markup()
+            self.assertEqual(hm["inline_keyboard"][0][0]["callback_data"], "login_start")
 
 
 if __name__ == "__main__":
