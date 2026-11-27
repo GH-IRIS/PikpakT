@@ -1,0 +1,493 @@
+"""Optional Telegram Companion Bot for PikPak Subtitle Translator (`pikpak-srt`).
+
+Workflow:
+  1. User runs `/login` to sign into their own PikPak account (OAuth Device Code).
+  2. User forwards videos to the official @PikPak_Bot (which saves them to `My Telegram`).
+  3. `/watch on` (or `/check`) auto-detects new videos in `My Telegram`, checks if target
+     subtitles already exist, and lets the user choose:
+       - Save With .srt / Save Without .srt
+       - Spoken Language (Auto, Korean, Chinese, Hindi, Japanese, etc.)
+       - Whisper Model (tiny, base, small, medium, large-v3-turbo, large-v3)
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import threading
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+from app import load_env_file
+from pikpak_api import (
+    PikPakClient,
+    pikpak_web_url,
+    poll_device_token,
+    request_device_code,
+)
+from subtitles import (
+    SUPPORTED_SOURCE_LANGUAGES,
+    SUPPORTED_TARGET_LANGUAGES,
+    WHISPER_MODELS,
+    build_srt_filename,
+    folder_has_matching_srt,
+    generate_srt_for_source,
+    probe_subtitle_tracks,
+    validate_model_name,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data" / "tg_users"
+
+
+class UserStore:
+    """Per-Telegram-user PikPak token and subtitle preferences store."""
+
+    def __init__(self, root: Path = DATA_DIR) -> None:
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _prefs_path(self, chat_id: int | str) -> Path:
+        return self.root / f"{chat_id}.json"
+
+    def token_path(self, chat_id: int | str) -> Path:
+        return self.root / f"{chat_id}.pikpak_token"
+
+    def get_prefs(self, chat_id: int | str) -> dict[str, Any]:
+        default = {
+            "model": validate_model_name(os.environ.get("DEFAULT_WHISPER_MODEL", "small")),
+            "source_lang": "auto",
+            "target_lang": "en",
+            "target_folder": os.environ.get("PIKPAK_TARGET_FOLDER", "T1.12"),
+            "watch": False,
+            "seen_ids": [],
+        }
+        p = self._prefs_path(chat_id)
+        if p.exists():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    default.update(loaded)
+            except Exception:
+                pass
+        return default
+
+    def save_prefs(self, chat_id: int | str, prefs: dict[str, Any]) -> None:
+        self._prefs_path(chat_id).write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+
+    def list_watching_chats(self) -> list[str]:
+        out: list[str] = []
+        for p in self.root.glob("*.json"):
+            cid = p.stem
+            if self.get_prefs(cid).get("watch"):
+                out.append(cid)
+        return out
+
+
+class BotAPI:
+    def __init__(self, token: str) -> None:
+        self.base_url = f"https://api.telegram.org/bot{token}"
+
+    def call(self, method: str, payload: dict[str, Any] | None = None, timeout: int = 25) -> dict[str, Any]:
+        req = urllib.request.Request(
+            f"{self.base_url}/{method}",
+            data=json.dumps(payload or {}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            print(f"[Telegram] {method} error: {exc}")
+            return {"ok": False, "description": str(exc)}
+
+    def send_message(self, chat_id: int | str, text: str, reply_markup: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        return self.call("sendMessage", payload)
+
+    def edit_message(self, chat_id: int | str, message_id: int, text: str, reply_markup: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        return self.call("editMessageText", payload)
+
+    def send_document(
+        self,
+        chat_id: int | str,
+        filename: str,
+        content: bytes,
+        caption: str = "",
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        boundary = f"----PikPakSrt{uuid.uuid4().hex}"
+        parts: list[bytes] = []
+        for k, v in [("chat_id", str(chat_id)), ("caption", caption), ("parse_mode", "HTML")]:
+            if v:
+                parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8"))
+        if reply_markup:
+            parts.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="reply_markup"\r\n\r\n{json.dumps(reply_markup)}\r\n'.encode("utf-8")
+            )
+        safe_fn = filename.replace('"', "")
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{safe_fn}"\r\n'
+            f"Content-Type: application/x-subrip\r\n\r\n".encode("utf-8")
+            + content
+            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        )
+        req = urllib.request.Request(
+            f"{self.base_url}/sendDocument",
+            data=b"".join(parts),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            print(f"[Telegram] sendDocument error: {exc}")
+            return {"ok": False, "description": str(exc)}
+
+
+def build_video_prompt_markup(file_id: str, prefs: dict[str, Any]) -> dict[str, Any]:
+    lang_label = SUPPORTED_SOURCE_LANGUAGES.get(prefs["source_lang"], prefs["source_lang"])
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📝 Save With .srt", "callback_data": f"go:1:{file_id}"},
+                {"text": "💾 Save Without .srt", "callback_data": f"go:0:{file_id}"},
+            ],
+            [
+                {"text": f"🌐 Lang: {lang_label[:14]}", "callback_data": f"menu_lang:{file_id}"},
+                {"text": f"🧠 Model: {prefs['model']}", "callback_data": f"menu_mod:{file_id}"},
+            ],
+        ]
+    }
+
+
+def build_settings_markup(prefs: dict[str, Any], file_id: str = "") -> tuple[str, dict[str, Any]]:
+    src = SUPPORTED_SOURCE_LANGUAGES.get(prefs["source_lang"], prefs["source_lang"])
+    tgt = SUPPORTED_TARGET_LANGUAGES.get(prefs["target_lang"], prefs["target_lang"])
+    text = (
+        f"⚙️ <b>Subtitle &amp; Save Settings</b>\n\n"
+        f"📁 <b>Target Folder:</b> <code>{html.escape(prefs['target_folder'])}</code> (change via /folder &lt;name&gt;)\n"
+        f"🌐 <b>Spoken Language:</b> {html.escape(src)}\n"
+        f"🎯 <b>Output Subtitles:</b> {html.escape(tgt)}\n"
+        f"🧠 <b>Whisper Model:</b> <code>{html.escape(prefs['model'])}</code>\n"
+        f"👁️ <b>Auto-Watch My Telegram:</b> {'ON' if prefs.get('watch') else 'OFF'}"
+    )
+    markup = {
+        "inline_keyboard": [
+            [
+                {"text": "🌐 Change Language", "callback_data": f"menu_lang:{file_id}"},
+                {"text": "🧠 Change Whisper Model", "callback_data": f"menu_mod:{file_id}"},
+            ],
+            [
+                {"text": "🎯 Target: English" if prefs["target_lang"] != "en" else "🎯 Target: Hindi", "callback_data": f"set_tgt:{'hi' if prefs['target_lang']=='en' else 'en'}:{file_id}"},
+                {"text": "👁️ Toggle Watch", "callback_data": "toggle_watch"},
+            ],
+        ]
+    }
+    return text, markup
+
+
+def main() -> None:
+    load_env_file(BASE_DIR / ".env")
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("TELEGRAM_BOT_TOKEN is required in .env to run telegram_bot.py")
+
+    api = BotAPI(token)
+    store = UserStore()
+
+    api.call(
+        "setMyCommands",
+        {
+            "commands": [
+                {"command": "login", "description": "Sign in to your PikPak account"},
+                {"command": "check", "description": "Check latest videos in PikPak My Telegram"},
+                {"command": "watch", "description": "Toggle auto-watch on My Telegram (on/off)"},
+                {"command": "settings", "description": "Choose Whisper model & language"},
+                {"command": "folder", "description": "Set PikPak target folder (default T1.12)"},
+                {"command": "logout", "description": "Sign out of PikPak"},
+                {"command": "help", "description": "How to use PikPak Subtitle Translator"},
+            ]
+        },
+    )
+
+    def _process_video(chat_id: int | str, file_id: str, include_srt: bool) -> None:
+        prefs = store.get_prefs(chat_id)
+        pp = PikPakClient(token_file=store.token_path(chat_id))
+        try:
+            det = pp.get_file_details(file_id)
+            name = str(det.get("name") or "video.mp4")
+            parent_id = str(det.get("parent_id") or "")
+            dl_url = str(det.get("download_url") or det.get("web_content_link") or "").strip()
+            t_folder_id = pp.ensure_folder(prefs["target_folder"])
+
+            if not include_srt:
+                pp.copy_item(file_id, t_folder_id)
+                api.send_message(
+                    chat_id,
+                    f"✅ Saved <b>{html.escape(name)}</b> to <b>{html.escape(prefs['target_folder'])}</b> (without <code>.srt</code>).",
+                    reply_markup={"inline_keyboard": [[{"text": "🌐 Open Folder", "url": pikpak_web_url(t_folder_id)}]]},
+                )
+                return
+
+            if not dl_url:
+                api.send_message(chat_id, "⚠️ Missing PikPak stream URL.")
+                return
+
+            siblings = [str(i.get("name") or "") for i in pp.list_folder_all(parent_id)] if parent_id else []
+            existing = folder_has_matching_srt(siblings, name)
+            tracks = probe_subtitle_tracks(dl_url)
+            if existing or any(tr.matches_language(prefs["target_lang"]) for tr in tracks):
+                pp.copy_item(file_id, t_folder_id)
+                api.send_message(
+                    chat_id,
+                    f"✅ <b>{html.escape(name)}</b> already has subtitles in target language.\n"
+                    f"Copied video to <b>{html.escape(prefs['target_folder'])}</b> without re-translating.",
+                )
+                return
+
+            pp.copy_item(file_id, t_folder_id)
+            srt_name = build_srt_filename(name)
+            api.send_message(
+                chat_id,
+                f"⏳ Generating <code>{html.escape(srt_name)}</code> using <code>{html.escape(prefs['model'])}</code> "
+                f"({html.escape(prefs['source_lang'])} → {html.escape(prefs['target_lang'])})...",
+            )
+            srt_text, method = generate_srt_for_source(
+                dl_url,
+                model_name=prefs["model"],
+                source_lang=prefs["source_lang"],
+                target_lang=prefs["target_lang"],
+                tracks=tracks,
+            )
+            if not srt_text.strip():
+                api.send_message(chat_id, "⚠️ No speech or subtitles found to translate.")
+                return
+
+            srt_bytes = srt_text.encode("utf-8")
+            pp.upload_bytes(srt_name, srt_bytes, parent_id=t_folder_id)
+            api.send_document(
+                chat_id,
+                srt_name,
+                srt_bytes,
+                caption=f"✅ Saved to PikPak <b>{html.escape(prefs['target_folder'])}</b> with <code>{html.escape(srt_name)}</code> <i>({html.escape(method)})</i>",
+                reply_markup={"inline_keyboard": [[{"text": "🌐 Open PikPak Folder", "url": pikpak_web_url(t_folder_id)}]]},
+            )
+        except Exception as exc:
+            api.send_message(chat_id, f"⚠️ Failed: {html.escape(str(exc))}")
+
+    def _watcher_loop() -> None:
+        while True:
+            for cid in store.list_watching_chats():
+                pp = PikPakClient(token_file=store.token_path(cid))
+                if not pp.token:
+                    continue
+                try:
+                    tg_id = pp.find_my_telegram_folder()
+                    if not tg_id:
+                        continue
+                    items = pp.list_folder_all(tg_id, max_items=30)
+                    prefs = store.get_prefs(cid)
+                    seen = set(prefs.get("seen_ids") or [])
+                    new_vids = [
+                        it for it in items
+                        if it.get("kind") != "folder"
+                        and re.search(r"\.(?:mp4|mkv|webm|avi|mov|m4v)$", str(it.get("name") or ""), re.I)
+                        and str(it.get("id")) not in seen
+                    ]
+                    if new_vids:
+                        for v in new_vids[:5]:
+                            vid = str(v["id"])
+                            seen.add(vid)
+                            api.send_message(
+                                cid,
+                                f"🆕 <b>New video in My Telegram:</b>\n🎬 {html.escape(str(v.get('name')))} ({html.escape(str(v.get('size', '-')))})\n\nChoose an option:",
+                                reply_markup=build_video_prompt_markup(vid, prefs),
+                            )
+                        prefs["seen_ids"] = list(seen)[-200:]
+                        store.save_prefs(cid, prefs)
+                except Exception:
+                    pass
+            time.sleep(20)
+
+    threading.Thread(target=_watcher_loop, daemon=True).start()
+    print("PikPak Subtitle Translator Telegram Bot running...")
+
+    last_update_id = 0
+    while True:
+        try:
+            resp = api.call("getUpdates", {"offset": last_update_id + 1, "timeout": 20}, timeout=30)
+            if not resp.get("ok"):
+                time.sleep(3)
+                continue
+            for upd in resp.get("result", []):
+                last_update_id = max(last_update_id, int(upd["update_id"]))
+                cb = upd.get("callback_query")
+                if cb:
+                    api.call("answerCallbackQuery", {"callback_query_id": cb["id"]})
+                    cmsg = cb.get("message") or {}
+                    cid = (cmsg.get("chat") or {}).get("id")
+                    mid = cmsg.get("message_id")
+                    data = cb.get("data", "")
+                    if not cid:
+                        continue
+                    prefs = store.get_prefs(cid)
+
+                    if data.startswith("go:"):
+                        _, with_srt, fid = data.split(":", 2)
+                        threading.Thread(target=_process_video, args=(cid, fid, with_srt == "1"), daemon=True).start()
+                    elif data.startswith("menu_lang:"):
+                        fid = data.split(":", 1)[1]
+                        rows = []
+                        row = []
+                        for code, label in SUPPORTED_SOURCE_LANGUAGES.items():
+                            mark = "✅ " if prefs["source_lang"] == code else ""
+                            row.append({"text": f"{mark}{label.split('(')[0].strip()}", "callback_data": f"set_lang:{code}:{fid}"})
+                            if len(row) == 2:
+                                rows.append(row)
+                                row = []
+                        if row:
+                            rows.append(row)
+                        api.send_message(cid, "🌐 <b>Select Spoken Language:</b>", reply_markup={"inline_keyboard": rows})
+                    elif data.startswith("set_lang:"):
+                        _, code, fid = data.split(":", 2)
+                        prefs["source_lang"] = code
+                        store.save_prefs(cid, prefs)
+                        if fid:
+                            api.send_message(cid, f"✅ Spoken language set to <b>{SUPPORTED_SOURCE_LANGUAGES.get(code, code)}</b>.", reply_markup=build_video_prompt_markup(fid, prefs))
+                        else:
+                            t, m = build_settings_markup(prefs)
+                            api.edit_message(cid, mid, t, reply_markup=m)
+                    elif data.startswith("menu_mod:"):
+                        fid = data.split(":", 1)[1]
+                        rows = [
+                            [{"text": f"{'✅ ' if prefs['model']==m else ''}{m} — {desc.split(',')[0]}", "callback_data": f"set_mod:{m}:{fid}"}]
+                            for m, desc in WHISPER_MODELS.items()
+                        ]
+                        api.send_message(cid, "🧠 <b>Choose Whisper Model:</b>", reply_markup={"inline_keyboard": rows})
+                    elif data.startswith("set_mod:"):
+                        _, mod, fid = data.split(":", 2)
+                        prefs["model"] = validate_model_name(mod)
+                        store.save_prefs(cid, prefs)
+                        if fid:
+                            api.send_message(cid, f"✅ Model set to <code>{prefs['model']}</code>.", reply_markup=build_video_prompt_markup(fid, prefs))
+                        else:
+                            t, m = build_settings_markup(prefs)
+                            api.edit_message(cid, mid, t, reply_markup=m)
+                    elif data.startswith("set_tgt:"):
+                        _, code, fid = data.split(":", 2)
+                        prefs["target_lang"] = code
+                        store.save_prefs(cid, prefs)
+                        t, m = build_settings_markup(prefs, fid)
+                        api.edit_message(cid, mid, t, reply_markup=m)
+                    elif data == "toggle_watch":
+                        prefs["watch"] = not prefs.get("watch", False)
+                        store.save_prefs(cid, prefs)
+                        t, m = build_settings_markup(prefs)
+                        api.edit_message(cid, mid, t, reply_markup=m)
+                    continue
+
+                msg = upd.get("message") or {}
+                cid = (msg.get("chat") or {}).get("id")
+                text = (msg.get("text") or "").strip()
+                if not cid or not text:
+                    continue
+                prefs = store.get_prefs(cid)
+                pp = PikPakClient(token_file=store.token_path(cid))
+
+                if text.startswith("/start") or text.startswith("/help"):
+                    api.send_message(
+                        cid,
+                        "<b>PikPak Subtitle Translator Bot</b>\n\n"
+                        "1. Run /login to connect your PikPak account.\n"
+                        "2. Forward videos to the official @PikPak_Bot so they save into <b>My Telegram</b>.\n"
+                        "3. Run /check (or enable /watch on) to pick <b>With .srt</b> / <b>Without .srt</b>, language, and Whisper model!\n\n"
+                        "<b>Commands:</b> /login | /check | /watch | /settings | /folder &lt;name&gt; | /logout",
+                    )
+                elif text.startswith("/login"):
+                    dev = request_device_code()
+                    api.send_message(
+                        cid,
+                        f"🔑 <b>Sign in to PikPak</b>\n\nOpen this link to authorize:\n{html.escape(dev['verification_uri_complete'])}\n"
+                        f"Code: <code>{html.escape(dev.get('user_code',''))}</code>",
+                    )
+
+                    def _finish_login(target_cid=cid, d=dev):
+                        tok = poll_device_token(d["device_code"], int(d.get("expires_in", 180)), int(d.get("interval", 3)))
+                        if tok:
+                            PikPakClient(token_file=store.token_path(target_cid)).save_token(tok)
+                            api.send_message(target_cid, "✅ Signed in to PikPak! Try /check or /watch on.")
+                        else:
+                            api.send_message(target_cid, "⚠️ Login timed out. Run /login again.")
+
+                    threading.Thread(target=_finish_login, daemon=True).start()
+                elif text.startswith("/logout"):
+                    pp.clear_token()
+                    api.send_message(cid, "Signed out of PikPak.")
+                elif text.startswith("/folder"):
+                    arg = text[7:].strip()
+                    if not arg:
+                        api.send_message(cid, f"Current target folder: <code>{html.escape(prefs['target_folder'])}</code>\nChange: <code>/folder T1.12</code>")
+                    else:
+                        prefs["target_folder"] = arg
+                        store.save_prefs(cid, prefs)
+                        api.send_message(cid, f"✅ Target folder set to <b>{html.escape(arg)}</b>.")
+                elif text.startswith("/watch"):
+                    arg = text[6:].strip().lower()
+                    prefs["watch"] = arg in ("on", "1", "true") if arg else not prefs.get("watch", False)
+                    store.save_prefs(cid, prefs)
+                    api.send_message(cid, f"👁️ Auto-watch on <b>My Telegram</b> is now <b>{'ON' if prefs['watch'] else 'OFF'}</b>.")
+                elif text.startswith("/settings"):
+                    t, m = build_settings_markup(prefs)
+                    api.send_message(cid, t, reply_markup=m)
+                elif text.startswith("/check"):
+                    if not pp.token:
+                        api.send_message(cid, "Please sign in first with /login.")
+                        continue
+                    tg_id = pp.find_my_telegram_folder()
+                    if not tg_id:
+                        api.send_message(cid, "No <b>My Telegram</b> folder found in PikPak yet.")
+                        continue
+                    vids = [
+                        it for it in pp.list_folder_all(tg_id, max_items=30)
+                        if it.get("kind") != "folder" and re.search(r"\.(?:mp4|mkv|webm|avi|mov|m4v)$", str(it.get("name") or ""), re.I)
+                    ]
+                    if not vids:
+                        api.send_message(cid, "No videos found in <b>My Telegram</b>.")
+                        continue
+                    for v in vids[:5]:
+                        api.send_message(
+                            cid,
+                            f"🎬 <b>{html.escape(str(v.get('name')))}</b> ({html.escape(str(v.get('size', '-')))})",
+                            reply_markup=build_video_prompt_markup(str(v["id"]), prefs),
+                        )
+        except Exception as exc:
+            print(f"[Bot] Loop error: {exc}")
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()
