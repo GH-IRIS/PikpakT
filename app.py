@@ -210,7 +210,7 @@ HTML_PAGE = """<!doctype html>
       <div>
         <strong>Telegram Companion Bot (Optional):</strong>
         <span id="tgStatus" class="pill">Not configured</span>
-        <div class="small" style="margin-top:4px;">Use your own bot OR share one running bot with multiple people (each person connects their own PikPak via <code>/login</code>).</div>
+        <div class="small" style="margin-top:4px;">Run your own private @BotFather bot locally on your PC — your tokens and Whisper AI stay 100% on your machine.</div>
       </div>
       <div class="actions">
         <button id="tgToggleBtn" class="sec" onclick="toggleTgBot()">Start / Stop Bot</button>
@@ -218,10 +218,10 @@ HTML_PAGE = """<!doctype html>
       </div>
     </div>
     <div class="small" style="margin-top:8px; line-height:1.5;">
-      <strong>3-step setup to use your own bot:</strong>
+      <strong>3-step setup to add your own private bot:</strong>
       1) Message <a href="https://t.me/BotFather" target="_blank">@BotFather</a> on Telegram and send <code>/newbot</code> &rarr;
-      2) Paste the token below (saved locally in gitignored <code>.env</code>) &rarr;
-      3) Click <strong>Save &amp; Start Bot</strong>, then message your bot <code>/login</code>.
+      2) Paste your bot token below (saved locally in gitignored <code>.env</code>) &rarr;
+      3) Click <strong>Save &amp; Start Bot</strong>, then message your bot <code>/start</code> and <code>/login</code>.
     </div>
     <div class="row" style="margin-top:10px;">
       <div class="grow">

@@ -442,9 +442,11 @@ def main() -> None:
                     api.send_message(
                         cid,
                         "<b>PikPak Subtitle Translator Bot</b>\n\n"
-                        "1. Run /login to connect your PikPak account.\n"
+                        "1. Run /login to connect your own PikPak account.\n"
                         "2. Forward videos to the official @PikPak_Bot so they save into <b>My Telegram</b>.\n"
                         "3. Run /check (or enable /watch on) to pick <b>With .srt</b> / <b>Without .srt</b>, language, and Whisper model!\n\n"
+                        f"🔒 <b>Your Telegram ID:</b> <code>{cid}</code>\n"
+                        "<i>Tip: Put this ID in ALLOWED_TELEGRAM_IDS inside .env to lock your bot so only you can use it.</i>\n\n"
                         "<b>Commands:</b> /login | /check | /watch | /settings | /folder &lt;name&gt; | /logout",
                     )
                 elif text.startswith("/login"):
