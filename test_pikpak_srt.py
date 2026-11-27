@@ -6,7 +6,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from app import AppState, make_handler
+from app import AppState, load_env_file, make_handler
 from pikpak_api import PikPakClient, parse_mcp_tool_text, pikpak_web_url
 from subtitles import (
     WHISPER_MODELS,
@@ -16,7 +16,7 @@ from subtitles import (
     segments_to_srt,
     validate_model_name,
 )
-from telegram_bot import UserStore, build_settings_markup, build_video_prompt_markup
+from telegram_bot import UserStore, build_settings_markup, build_video_prompt_markup, parse_allowed_ids
 
 
 class FakePikPak(PikPakClient):
@@ -88,11 +88,24 @@ class TestPikPakSrt(unittest.TestCase):
                 tok_res = json.loads(opener.open(req).read().decode())
                 self.assertTrue(tok_res["ok"])
                 self.assertIn("TELEGRAM_BOT_TOKEN=123:test_tok", env_path.read_text(encoding="utf-8"))
+
+                clr_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/telegram/clear", data=b"{}", method="POST")
+                clr_res = json.loads(opener.open(clr_req).read().decode())
+                self.assertTrue(clr_res["ok"])
+                self.assertNotIn("123:test_tok", env_path.read_text(encoding="utf-8"))
+
+                quoted_env = Path(tmp) / ".env.quoted"
+                quoted_env.write_text('TEST_QUOTED_KEY="abc_123"\n', encoding="utf-8")
+                load_env_file(quoted_env)
+                import os
+                self.assertEqual(os.environ.get("TEST_QUOTED_KEY"), "abc_123")
             finally:
                 srv.shutdown()
                 srv.server_close()
 
     def test_telegram_user_store_and_keyboards(self):
+        self.assertEqual(parse_allowed_ids(""), set())
+        self.assertEqual(parse_allowed_ids("111, 222 "), {"111", "222"})
         with tempfile.TemporaryDirectory() as tmp:
             store = UserStore(root=Path(tmp))
             prefs = store.get_prefs("999")

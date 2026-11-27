@@ -89,6 +89,17 @@ class UserStore:
         return out
 
 
+def _scrub_token(text: str) -> str:
+    return re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot<REDACTED>", text)
+
+
+def parse_allowed_ids(raw: str | None = None) -> set[str]:
+    val = (raw if raw is not None else os.environ.get("ALLOWED_TELEGRAM_IDS", "")).strip()
+    if not val:
+        return set()
+    return {part.strip() for part in val.split(",") if part.strip()}
+
+
 class BotAPI:
     def __init__(self, token: str) -> None:
         self.base_url = f"https://api.telegram.org/bot{token}"
@@ -104,8 +115,9 @@ class BotAPI:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:
-            print(f"[Telegram] {method} error: {exc}")
-            return {"ok": False, "description": str(exc)}
+            safe_err = _scrub_token(str(exc))
+            print(f"[Telegram] {method} error: {safe_err}")
+            return {"ok": False, "description": safe_err}
 
     def send_message(self, chat_id: int | str, text: str, reply_markup: dict[str, Any] | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -164,8 +176,9 @@ class BotAPI:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:
-            print(f"[Telegram] sendDocument error: {exc}")
-            return {"ok": False, "description": str(exc)}
+            safe_err = _scrub_token(str(exc))
+            print(f"[Telegram] sendDocument error: {safe_err}")
+            return {"ok": False, "description": safe_err}
 
 
 def build_video_prompt_markup(file_id: str, prefs: dict[str, Any]) -> dict[str, Any]:
@@ -218,6 +231,7 @@ def main() -> None:
 
     api = BotAPI(token)
     store = UserStore()
+    allowed_ids = parse_allowed_ids()
 
     api.call(
         "setMyCommands",
@@ -354,6 +368,9 @@ def main() -> None:
                     data = cb.get("data", "")
                     if not cid:
                         continue
+                    if allowed_ids and str(cid) not in allowed_ids:
+                        api.send_message(cid, "🔒 This bot is set to private mode. Run your own copy from GH-IRIS/PikpakT.")
+                        continue
                     prefs = store.get_prefs(cid)
 
                     if data.startswith("go:"):
@@ -414,6 +431,9 @@ def main() -> None:
                 cid = (msg.get("chat") or {}).get("id")
                 text = (msg.get("text") or "").strip()
                 if not cid or not text:
+                    continue
+                if allowed_ids and str(cid) not in allowed_ids:
+                    api.send_message(cid, "🔒 This bot is set to private mode. Clone GH-IRIS/PikpakT and paste your own @BotFather token to run your own bot.")
                     continue
                 prefs = store.get_prefs(cid)
                 pp = PikPakClient(token_file=store.token_path(cid))

@@ -46,24 +46,30 @@ def load_env_file(env_path: Path) -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip())
+        clean_val = v.strip().strip('"').strip("'")
+        os.environ.setdefault(k.strip(), clean_val)
 
 
 def save_env_key(env_path: Path, key: str, value: str) -> None:
     """Create or update a single KEY=VALUE line in `.env` cleanly."""
+    clean = value.strip()
     lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
     updated = False
     new_lines: list[str] = []
     for raw in lines:
         if raw.strip().startswith(f"{key}="):
-            new_lines.append(f"{key}={value.strip()}")
+            if clean:
+                new_lines.append(f"{key}={clean}")
             updated = True
         else:
             new_lines.append(raw)
-    if not updated:
-        new_lines.append(f"{key}={value.strip()}")
-    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-    os.environ[key] = value.strip()
+    if not updated and clean:
+        new_lines.append(f"{key}={clean}")
+    env_path.write_text("\n".join(new_lines) + ("\n" if new_lines else ""), encoding="utf-8")
+    if clean:
+        os.environ[key] = clean
+    else:
+        os.environ.pop(key, None)
 
 
 def has_cuda_gpu() -> bool:
@@ -84,6 +90,7 @@ class AppState:
         self.srt_dir.mkdir(parents=True, exist_ok=True)
         self.env_file = env_file or (BASE_DIR / ".env")
         self.tg_proc: subprocess.Popen | None = None
+        self.tg_bot_username: str = ""
         self.jobs: dict[str, dict[str, Any]] = {}
         self.lock = threading.Lock()
 
@@ -203,18 +210,26 @@ HTML_PAGE = """<!doctype html>
       <div>
         <strong>Telegram Companion Bot (Optional):</strong>
         <span id="tgStatus" class="pill">Not configured</span>
-        <div class="small" style="margin-top:4px;">Paste your own @BotFather token to run your own bot (multiple Telegram users can each <code>/login</code> to their own PikPak).</div>
+        <div class="small" style="margin-top:4px;">Use your own bot OR share one running bot with multiple people (each person connects their own PikPak via <code>/login</code>).</div>
       </div>
       <div class="actions">
         <button id="tgToggleBtn" class="sec" onclick="toggleTgBot()">Start / Stop Bot</button>
+        <button id="tgClearBtn" class="sec hidden" onclick="clearTgToken()">Remove Token</button>
       </div>
+    </div>
+    <div class="small" style="margin-top:8px; line-height:1.5;">
+      <strong>3-step setup to use your own bot:</strong>
+      1) Message <a href="https://t.me/BotFather" target="_blank">@BotFather</a> on Telegram and send <code>/newbot</code> &rarr;
+      2) Paste the token below (saved locally in gitignored <code>.env</code>) &rarr;
+      3) Click <strong>Save &amp; Start Bot</strong>, then message your bot <code>/login</code>.
     </div>
     <div class="row" style="margin-top:10px;">
       <div class="grow">
-        <input id="tgTokenInput" type="password" placeholder="Paste your TELEGRAM_BOT_TOKEN from @BotFather (saved locally in .env)" />
+        <input id="tgTokenInput" type="password" placeholder="Paste your TELEGRAM_BOT_TOKEN from @BotFather (e.g. 123456:ABC...)" />
       </div>
-      <div>
-        <button onclick="saveTgToken()">Save Bot Token</button>
+      <div class="actions">
+        <button class="ok" onclick="saveTgToken(true)">Save &amp; Start Bot</button>
+        <button class="sec" onclick="saveTgToken(false)">Save Token Only</button>
       </div>
     </div>
     <div id="tgMsg" class="small" style="margin-top:6px;"></div>
@@ -268,11 +283,14 @@ async function init() {
 
 function updateTgUi(st) {
   const el = document.getElementById('tgStatus');
+  const clr = document.getElementById('tgClearBtn');
+  if (st.telegram_configured) clr.classList.remove('hidden');
+  else clr.classList.add('hidden');
   if (st.telegram_running) {
-    el.textContent = st.telegram_bot_username ? `Running (@${st.telegram_bot_username})` : 'Running';
+    el.innerHTML = st.telegram_bot_username ? `Running (<a href="https://t.me/${st.telegram_bot_username}" target="_blank">@${st.telegram_bot_username}</a>)` : 'Running';
     el.className = 'pill ok';
   } else if (st.telegram_configured) {
-    el.textContent = st.telegram_bot_username ? `Ready (@${st.telegram_bot_username})` : 'Token saved';
+    el.textContent = st.telegram_bot_username ? `Ready (@${st.telegram_bot_username})` : 'Token saved (.env)';
     el.className = 'pill';
   } else {
     el.textContent = 'Not configured';
@@ -280,15 +298,23 @@ function updateTgUi(st) {
   }
 }
 
-async function saveTgToken() {
+async function saveTgToken(autoStart) {
   const tok = document.getElementById('tgTokenInput').value.trim();
   if (!tok) return;
+  document.getElementById('tgMsg').textContent = 'Verifying token with Telegram...';
   const r = await api('/api/telegram/token', {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({token: tok})
+    body: JSON.stringify({token: tok, auto_start: !!autoStart})
   });
   document.getElementById('tgTokenInput').value = '';
-  document.getElementById('tgMsg').textContent = r.ok ? `Saved token for @${r.username || 'bot'}` : ('Error: ' + (r.error || 'invalid token'));
+  document.getElementById('tgMsg').textContent = r.ok ? (r.message || `Saved token for @${r.username || 'bot'}`) : ('Error: ' + (r.error || 'invalid token'));
+  const st = await api('/api/auth/status');
+  updateTgUi(st);
+}
+
+async function clearTgToken() {
+  const r = await api('/api/telegram/clear', {method: 'POST'});
+  document.getElementById('tgMsg').textContent = r.message || '';
   const st = await api('/api/auth/status');
   updateTgUi(st);
 }
@@ -528,6 +554,7 @@ def make_handler(state: AppState):
                     "default_target_folder": os.environ.get("PIKPAK_TARGET_FOLDER", "T1.12"),
                     "telegram_configured": bool(tg_tok),
                     "telegram_running": tg_running,
+                    "telegram_bot_username": state.tg_bot_username,
                 }
                 if not state.pikpak.token:
                     self._send_json(200, {**base_info, "signed_in": False})
@@ -647,7 +674,27 @@ def make_handler(state: AppState):
                         self._send_json(400, {"ok": False, "error": str(exc)})
                         return
                 save_env_key(state.env_file, "TELEGRAM_BOT_TOKEN", tok)
-                self._send_json(200, {"ok": True, "username": username})
+                state.tg_bot_username = username
+                msg = f"Saved token for @{username or 'bot'}."
+                if body.get("auto_start"):
+                    if state.tg_proc and state.tg_proc.poll() is None:
+                        state.tg_proc.terminate()
+                        state.tg_proc = None
+                    state.tg_proc = subprocess.Popen(
+                        [sys.executable, "-u", str(BASE_DIR / "telegram_bot.py")],
+                        cwd=str(BASE_DIR),
+                    )
+                    msg = f"Saved & started @{username or 'bot'} (PID {state.tg_proc.pid})."
+                self._send_json(200, {"ok": True, "username": username, "message": msg})
+                return
+
+            if self.path == "/api/telegram/clear":
+                if state.tg_proc and state.tg_proc.poll() is None:
+                    state.tg_proc.terminate()
+                    state.tg_proc = None
+                save_env_key(state.env_file, "TELEGRAM_BOT_TOKEN", "")
+                state.tg_bot_username = ""
+                self._send_json(200, {"ok": True, "message": "Removed local Telegram bot token."})
                 return
 
             if self.path == "/api/telegram/toggle":
