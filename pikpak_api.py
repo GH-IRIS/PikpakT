@@ -16,7 +16,7 @@ from typing import Any
 
 PIKPAK_MCP_URL = "https://pikpak.ai/mcp"
 PIKPAK_DRIVE_API = "https://api-drive.mypikpak.com/drive/v1"
-PIKPAK_CLIENT_ID = "YUMx5nI8ZU8Ap8pm"
+PIKPAK_CLIENT_ID = "aal7sToC85zMXEpJ"
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -70,15 +70,10 @@ def pikpak_web_url(folder_id: str = "") -> str:
 
 
 def request_device_code() -> dict[str, Any]:
-    """Start PikPak OAuth 2.0 Device Authorization Flow (browser / QR login)."""
+    """Start PikPak OAuth 2.0 Device Authorization Flow (official /drive/activate flow)."""
     req = urllib.request.Request(
         "https://user.mypikpak.com/v1/auth/device/code",
-        data=json.dumps(
-            {
-                "client_id": PIKPAK_CLIENT_ID,
-                "scope": "openid files:read files:write files:manage cloud_download",
-            }
-        ).encode("utf-8"),
+        data=json.dumps({"client_id": PIKPAK_CLIENT_ID}).encode("utf-8"),
         headers={"Content-Type": "application/json", "User-Agent": DEFAULT_UA},
         method="POST",
     )
